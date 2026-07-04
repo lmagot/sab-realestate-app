@@ -1,0 +1,348 @@
+// ============================================================================
+// SAB & Real Estate Operating App — Prisma Schema
+//
+// Aislamiento de datos: se usan 3 ESQUEMAS de Postgres distintos dentro de la
+// misma base de datos:
+//   - "core"        -> usuarios y autenticación (compartido, mínimo necesario)
+//   - "sab"         -> operaciones/auditoría/finanzas de la Sociedad Agente de Bolsa
+//   - "real_estate" -> portafolio inmobiliario (completamente aislado de "sab")
+//
+// Esto cumple el requisito de "seguridad de datos": ninguna tabla de
+// real_estate hace referencia (FK) a tablas de sab, y viceversa. Cada
+// esquema puede además recibir permisos de Postgres distintos (ver README,
+// sección "Aislamiento y permisos") si se quiere separar también a nivel de
+// roles de base de datos.
+// ============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["multiSchema"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+  schemas  = ["core", "sab", "real_estate"]
+}
+
+// ---------------------------------------------------------------------------
+// CORE — usuarios y roles (compartido por ambos módulos solo para login)
+// ---------------------------------------------------------------------------
+
+enum Role {
+  CEO // Lucia: acceso total
+  EQUIPO // Miguel, Haydee, Justina, etc.: acceso restringido a sus propios formularios
+
+  @@schema("core")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(EQUIPO)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  // Relaciones SAB (el usuario solo puede ver/crear sus propios registros)
+  checkInsMorning CheckInMorning[]
+  checkInsEvening CheckInEvening[]
+  incidencias     AuditoriaIncidencia[]
+  employeeProfile Employee?
+
+  @@schema("core")
+}
+
+// ---------------------------------------------------------------------------
+// SAB — Operaciones y Auditoría
+// ---------------------------------------------------------------------------
+
+model CheckInMorning {
+  id     String   @id @default(cuid())
+  userId String
+  user   User     @relation(fields: [userId], references: [id])
+  fecha  DateTime @default(now()) // fecha del día que se reporta
+
+  accionesPost5pmAyer     String
+  evidenciaPost5pmUrl     String // bloqueante: no se permite guardar sin este archivo
+  acciones815a9amHoy      String
+  evidencia815a9amUrl     String // bloqueante: no se permite guardar sin este archivo
+
+  submittedAt DateTime @default(now())
+  isLate      Boolean  @default(false) // true si submittedAt > 09:00 del día
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, fecha])
+  @@schema("sab")
+}
+
+model CheckInEvening {
+  id     String   @id @default(cuid())
+  userId String
+  user   User     @relation(fields: [userId], references: [id])
+  fecha  DateTime @default(now())
+
+  totalOperacionesEjecutadas Int
+  evidenciaSivXxiUrl         String // bloqueante
+
+  // Se guarda como JSON: [{ "nombre": "...", "rut": "..." }, ...]
+  clientesNuevosJson    String
+  clientesAntiguosActivos Int
+
+  cuadreCajaCustodia Boolean
+  planAccionCuadre   String? // obligatorio si cuadreCajaCustodia = false (validado en server action)
+
+  submittedAt DateTime @default(now())
+  isLate      Boolean  @default(false) // true si submittedAt > 17:00 del día
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, fecha])
+  @@schema("sab")
+}
+
+enum TipoIncidencia {
+  CHECKIN_TARDE
+  SIN_EVIDENCIA
+  CUADRE_NEGATIVO
+
+  @@schema("sab")
+}
+
+model AuditoriaIncidencia {
+  id        String         @id @default(cuid())
+  userId    String
+  user      User           @relation(fields: [userId], references: [id])
+  tipo      TipoIncidencia
+  fecha     DateTime       @default(now())
+  detalle   String
+  reporteId String? // id del CheckInMorning/Evening relacionado, si aplica
+
+  createdAt DateTime @default(now())
+
+  @@index([userId, fecha])
+  @@schema("sab")
+}
+
+model Employee {
+  id     String  @id @default(cuid())
+  userId String? @unique
+  user   User?   @relation(fields: [userId], references: [id])
+
+  nombre       String
+  cargo        String?
+  sueldoBruto  Decimal  @db.Decimal(12, 2)
+  multiplicador Decimal @default(1.45) @db.Decimal(4, 2) // Fully Loaded Cost factor
+  fechaIngreso DateTime
+  activo       Boolean  @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@schema("sab")
+}
+
+model Client {
+  id             String   @id @default(cuid())
+  nombre         String
+  rut            String?
+  mes            String // formato "YYYY-MM"
+  revenueMensual Decimal  @db.Decimal(14, 2)
+  esTop20        Boolean  @default(false) // calculado por el motor de Pareto
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([nombre, mes])
+  @@index([mes])
+  @@schema("sab")
+}
+
+model Dividendo {
+  id             String   @id @default(cuid())
+  cliente        String
+  monto          Decimal  @db.Decimal(14, 2)
+  banco          String
+  via            String // ej. "Transferencia", "Cheque"
+  fecha          DateTime @default(now())
+  registradoPor  String
+
+  createdAt DateTime @default(now())
+
+  @@schema("sab")
+}
+
+model TransferenciaSalida {
+  id            String   @id @default(cuid())
+  monto         Decimal  @db.Decimal(14, 2)
+  destinatario  String
+  banco         String
+  razon         String // obligatorio
+  fecha         DateTime @default(now())
+  registradoPor String
+
+  createdAt DateTime @default(now())
+
+  @@schema("sab")
+}
+
+// ---------------------------------------------------------------------------
+// REAL ESTATE — módulo aislado (sin relaciones hacia el esquema "sab")
+// ---------------------------------------------------------------------------
+
+enum EstadoPropiedad {
+  ACTIVA
+  EN_VENTA
+  EN_REMODELACION
+  VENDIDA
+
+  @@schema("real_estate")
+}
+
+model Propiedad {
+  id            String          @id @default(cuid())
+  nombre        String
+  direccion     String
+  zonificacion  String
+  valorCompra   Decimal         @db.Decimal(14, 2)
+  valorActual   Decimal         @db.Decimal(14, 2)
+  ingresoAnual  Decimal         @default(0) @db.Decimal(14, 2) // usado para calcular ROI
+  estado        EstadoPropiedad @default(ACTIVA)
+
+  inquilinos      Inquilino[]
+  infraestructura InfraestructuraTecnica[]
+  unidades        UnidadRentable[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@schema("real_estate")
+}
+
+// ---------------------------------------------------------------------------
+// Rent Roll Maestro — una fila por unidad rentable del edificio, sin excepción
+// (ocupada en efectivo, ocupada en trueque/canje, vacante, o de uso propio).
+// Es la fuente única de verdad para ocupación, costo de oportunidad y
+// benchmarking de $/m². Ver src/lib/rentRoll.ts para las reglas de negocio.
+// ---------------------------------------------------------------------------
+
+enum EstadoUnidad {
+  OCUPADO_EFECTIVO // paga renta en efectivo/transferencia normal
+  OCUPADO_TRUEQUE // ocupada por un tercero, pero a cambio de servicios, no de caja
+  VACANTE
+  USO_PROPIO // ocupada por la propia empresa dueña del edificio
+
+  @@schema("real_estate")
+}
+
+enum Moneda {
+  SOLES
+  DOLARES
+
+  @@schema("real_estate")
+}
+
+enum EstadoContratoUnidad {
+  VIGENTE
+  POR_ACTUALIZAR
+  VENCIDO
+  NO_APLICA // vacante o uso propio: no hay contrato de arrendamiento
+
+  @@schema("real_estate")
+}
+
+model UnidadRentable {
+  id          String    @id @default(cuid())
+  propiedadId String
+  propiedad   Propiedad @relation(fields: [propiedadId], references: [id])
+
+  codigo String // ej. "301", "401", "601/602", "Piso 2"
+  m2     Decimal @db.Decimal(8, 2)
+  estado EstadoUnidad
+
+  ocupanteNombre String? // razón social del inquilino/ocupante (si aplica)
+  ocupanteRuc    String?
+
+  // Renta base: monto real si es OCUPADO_EFECTIVO, o monto imputado/ask si
+  // es trueque, uso propio, o el precio de lista de una unidad vacante.
+  moneda    Moneda?
+  rentaBase Decimal? @db.Decimal(12, 2)
+  igvIncluido Boolean @default(false)
+
+  mantenimiento      Decimal? @db.Decimal(12, 2) // cuota de mantenimiento, si es línea separada
+  serviciosIncluidos Boolean  @default(false) // agua/luz incluidos en la renta, o aparte
+
+  fechaInicioContrato DateTime?
+  fechaFinContrato    DateTime?
+  estadoContrato      EstadoContratoUnidad @default(NO_APLICA)
+
+  notas String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([propiedadId, codigo])
+  @@schema("real_estate")
+}
+
+model Inquilino {
+  id                String    @id @default(cuid())
+  propiedadId       String
+  propiedad         Propiedad @relation(fields: [propiedadId], references: [id])
+
+  nombre            String
+  canonMensual      Decimal   @db.Decimal(12, 2)
+  diaVencimiento    Int // día del mes en que vence el pago
+  moraActual        Decimal   @default(0) @db.Decimal(12, 2)
+  facturacionAlDia  Boolean   @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@schema("real_estate")
+}
+
+enum TipoInfraestructura {
+  MEDIDOR_LUZ
+  MEDIDOR_AGUA
+  MEDIDOR_GAS
+  PERMISO_MUNICIPAL
+  OTRO
+
+  @@schema("real_estate")
+}
+
+model InfraestructuraTecnica {
+  id               String              @id @default(cuid())
+  propiedadId      String
+  propiedad        Propiedad           @relation(fields: [propiedadId], references: [id])
+
+  tipo             TipoInfraestructura
+  numero           String // número de medidor/permiso
+  fechaVencimiento DateTime?
+  estado           String // ej. "Vigente", "Por vencer", "Vencido"
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@schema("real_estate")
+}
+
+// Cache diario del tipo de cambio SUNAT (USD -> PEN), usado para consolidar
+// costos/ingresos en dólares y soles del portafolio (ej. costo de oportunidad
+// del piso de uso propio, o de unidades pagadas "en especie"/trueque).
+// Se llena automáticamente desde la API de Decolecta (src/lib/exchangeRate.ts)
+// y sirve de respaldo si la API externa falla momentáneamente.
+model TipoCambioCache {
+  id        String   @id @default(cuid())
+  fecha     String   @unique // formato YYYY-MM-DD
+  compra    Decimal  @db.Decimal(6, 3)
+  venta     Decimal  @db.Decimal(6, 3)
+  fuente    String   @default("decolecta.com (SUNAT)")
+  fetchedAt DateTime @default(now())
+
+  @@schema("real_estate")
+}
